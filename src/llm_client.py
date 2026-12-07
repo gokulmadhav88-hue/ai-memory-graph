@@ -26,13 +26,21 @@ import json
 import math
 import os
 import re
+from types import SimpleNamespace
+from urllib import request, error, parse
 from threading import RLock, local
 from time import perf_counter
 from typing import Any, Callable
+from src.performance import model_timeout, record_usage, request_usage, budget_exhausted
+from src.tracing import emit
 
 
 class LLMError(Exception):
     """Any failure to get a usable answer from the model."""
+
+
+class StructuredOutputError(LLMError):
+    """A returned answer needs repair; transport failures must not masquerade as this."""
 
 
 # provider function signature:
@@ -170,7 +178,102 @@ def _anthropic_request(client, model, prompt, system, max_tokens, temperature, j
     return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text"), resp.usage
 
 
-_PROVIDERS: dict[str, ProviderFn] = {"fake": _fake, "openai": _openai, "anthropic": _anthropic}
+def _ollama(*args):
+    """Registry marker; LLMClient provides instance timeout and retry controls."""
+    raise LLMError("Use LLMClient(provider='ollama')")
+
+
+def _ollama_request(client, model, prompt, system, max_tokens, temperature, json_mode):
+    messages = ([{"role": "system", "content": system}] if system else [])
+    messages.append({"role": "user", "content": prompt + (
+        "\nReturn only one JSON object." if json_mode else "")})
+    payload = {"model": model, "messages": messages, "stream": False, "think": False,
+               "options": {"temperature": temperature, "num_predict": max_tokens,
+                           "num_ctx": client.ollama_num_ctx}}
+    stream_json = False
+    if json_mode:
+        payload["format"] = "json"
+        from src.performance import cpu_query_mode
+        if cpu_query_mode():
+            stream_json = True
+            payload['stream'] = True
+            from src.ollama_schemas import output_schema
+            schema = output_schema(client.agent, prompt)
+            if schema:
+                payload['format'] = schema
+        if client.agent == 'extraction' and os.getenv('OLLAMA_EXTRACTION_SCHEMA', '0') == '1':
+            from src.extraction_schema import extraction_schema
+            payload['format'] = extraction_schema()
+    req = request.Request(client.ollama_base_url + "/api/chat",
+                          data=json.dumps(payload).encode("utf-8"),
+                          headers={"Content-Type": "application/json"}, method="POST")
+    for attempt in range(client.max_retries + 1):
+        from src.ingestion.control import checkpoint
+        checkpoint()
+        try:
+            with request.urlopen(req, timeout=model_timeout(client.timeout)) as response:
+                if stream_json:
+                    # End CPU generation once the requested JSON object is complete.
+                    # Some small models otherwise continue producing whitespace until
+                    # the token limit. Closing this response cancels the unused tail.
+                    pieces, size = [], 0
+                    raw = {}
+                    for line in response:
+                        checkpoint()
+                        if budget_exhausted():
+                            raise TimeoutError('Question model-processing budget exhausted')
+                        if not line.strip():
+                            continue
+                        raw = json.loads(line)
+                        if raw.get('error'):
+                            raise LLMError('Ollama returned an error; inspect the local Ollama service')
+                        piece = raw.get('message', {}).get('content', '')
+                        if not isinstance(piece, str):
+                            raise LLMError('Ollama did not return message.content text')
+                        pieces.append(piece)
+                        size += len(piece)
+                        if size > 1024 * 1024:
+                            raise LLMError('Ollama JSON response exceeds the size limit')
+                        content = ''.join(pieces)
+                        try:
+                            decoded = json.loads(content)
+                        except (ValueError, TypeError):
+                            decoded = None
+                        if isinstance(decoded, dict):
+                            raw = dict(raw, message={'content': content},
+                                       usage_complete=bool(raw.get('done')))
+                            break
+                        if raw.get('done'):
+                            raw = dict(raw, message={'content': content}, usage_complete=True)
+                            break
+                    else:
+                        raise LLMError('Ollama stream ended before a complete JSON response')
+                else:
+                    raw = json.load(response)
+            if raw.get("error"):
+                raise LLMError("Ollama returned an error; inspect the local Ollama service")
+            if raw.get("done_reason") == "length":
+                raise LLMError("Ollama output reached its token limit; use a smaller document chunk or increase the budget")
+            content = raw.get("message", {}).get("content")
+            if not isinstance(content, str):
+                raise LLMError("Ollama did not return message.content text")
+            timings = {key: raw[key] / 1e9 for key in
+                       ('load_duration', 'prompt_eval_duration', 'eval_duration', 'total_duration')
+                       if isinstance(raw.get(key), (int, float)) and raw[key] >= 0}
+            return content, SimpleNamespace(prompt_tokens=raw.get("prompt_eval_count", 0),
+                                             completion_tokens=raw.get("eval_count", 0),
+                                             usage_complete=raw.get('usage_complete', True),
+                                             ollama_timings=timings)
+        except error.HTTPError as exc:
+            if exc.code < 500 or attempt == client.max_retries:
+                raise LLMError(f"Ollama request failed (HTTP {exc.code}); check service and model name") from exc
+        except (error.URLError, TimeoutError) as exc:
+            if attempt == client.max_retries:
+                raise LLMError("Cannot reach Ollama within the configured timeout; check OLLAMA_BASE_URL and the running service") from exc
+
+
+_PROVIDERS: dict[str, ProviderFn] = {"fake": _fake, "openai": _openai, "anthropic": _anthropic,
+                                     "ollama": _ollama}
 
 
 def register_provider(name: str, fn: ProviderFn) -> None:
@@ -207,12 +310,25 @@ class LLMClient:
         self._closed = False
         self._usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "elapsed_seconds": 0.0}
         self._local = local()
+        if self.provider == "ollama":
+            self.ollama_base_url = (_env("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
+            url = parse.urlsplit(self.ollama_base_url)
+            if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
+                raise LLMError("OLLAMA_BASE_URL must be an HTTP(S) server URL without credentials, query or fragment")
+            try:
+                self.ollama_num_ctx = int(_env("OLLAMA_NUM_CTX") or "8192")
+            except ValueError as exc:
+                raise LLMError("OLLAMA_NUM_CTX must be an integer") from exc
+            if not 1024 <= self.ollama_num_ctx <= 131072:
+                raise LLMError("OLLAMA_NUM_CTX must be between 1024 and 131072")
 
     def __repr__(self) -> str:
         return f"LLMClient(agent={self.agent!r}, provider={self.provider!r}, model={self.model!r})"
 
     def _raw(self, prompt: str, system: str | None, max_tokens: int,
              temperature: float, json_mode: bool) -> str:
+        from src.ingestion.control import checkpoint
+        checkpoint()
         if not isinstance(prompt, str) or not prompt.strip():
             raise LLMError("prompt must be a non-empty string")
         if self._closed:
@@ -224,13 +340,21 @@ class LLMClient:
             raise LLMError(f"unknown provider '{self.provider}' (known: {sorted(_PROVIDERS)})")
         started = perf_counter()
         usage = None
+        succeeded = False
+        call_info = {'agent': self.agent, 'provider': self.provider, 'model': self.model,
+                     'output_token_limit': max_tokens}
+        emit('model_call', 'started', call_info)
         try:
-            if (self.provider == "openai" and fn is _openai) or (self.provider == "anthropic" and fn is _anthropic):
+            model_timeout(self.timeout)
+            if self.provider == "ollama" and fn is _ollama:
+                out, usage = _ollama_request(self, self.model, prompt, system, max_tokens, temperature, json_mode)
+            elif (self.provider == "openai" and fn is _openai) or (self.provider == "anthropic" and fn is _anthropic):
                 client = self._get_sdk()
                 request = _openai_request if self.provider == "openai" else _anthropic_request
                 out, usage = request(client, self.model, prompt, system, max_tokens, temperature, json_mode)
             else:
                 out = fn(self.model, prompt, system, max_tokens, temperature, self.api_key, json_mode)
+            succeeded = isinstance(out, str)
         except LLMError:
             raise
         except Exception as e:      # SDK / network / auth errors
@@ -246,8 +370,14 @@ class LLMClient:
                     self._usage[key] += value
                     current[key] += value
                 self._local.usage = current
+                record_usage(self, delta)
+            timings = getattr(usage, 'ollama_timings', {})
+            emit('model_call', 'completed' if succeeded else 'failed',
+                 call_info | delta | {'ollama_seconds': timings,
+                     'token_usage_complete': getattr(usage, 'usage_complete', usage is not None)})
         if not isinstance(out, str):
             raise LLMError(f"{self.provider} returned {type(out).__name__}, expected text")
+        checkpoint()
         return out
 
     def _get_sdk(self):
@@ -268,7 +398,10 @@ class LLMClient:
             return self._sdk
 
     def usage(self):
-        """Counters for this thread; query deltas exclude concurrent callers."""
+        """Request scope when available; otherwise counters for this thread."""
+        counts = request_usage(self)
+        if counts is not None:
+            return dict.fromkeys(self._usage, 0) | counts
         return dict(getattr(self._local, "usage", dict.fromkeys(self._usage, 0)))
 
     def total_usage(self):
@@ -299,7 +432,10 @@ class LLMClient:
     def complete_json(self, prompt: str, system: str | None = None, max_tokens: int = 1000) -> dict:
         """Return a parsed JSON object. Retries ONCE on bad JSON, then raises LLMError."""
         last = ""
-        for attempt in range(2):
+        # Extraction owns its one repair, including schema/grounding validation.
+        # A second repair layer used to multiply this into four generations.
+        attempts = 1 if self.agent == 'extraction' else 2
+        for attempt in range(attempts):
             p = prompt if attempt == 0 else (
                 prompt + "\n\nYour previous reply was not valid JSON. "
                          "Return ONLY one valid JSON object and nothing else.")
@@ -308,7 +444,7 @@ class LLMClient:
                 return _parse_json_object(text)
             except ValueError as e:
                 last = str(e)
-        raise LLMError(f"model did not return a valid JSON object after one retry: {last}")
+        raise StructuredOutputError(f"model did not return a valid JSON object after {attempts} attempt(s): {last}")
 
 
 # ---------------------------------------------------------------------------

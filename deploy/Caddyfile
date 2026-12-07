@@ -1,0 +1,10 @@
+{$APP_DOMAIN} {
+    encode zstd gzip
+    # Streamlit's live session uses WebSockets, handled by reverse_proxy.
+    reverse_proxy app:8501
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy same-origin
+        -Server
+    }
+}

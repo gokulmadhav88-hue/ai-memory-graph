@@ -1,132 +1,92 @@
 # AI Memory Graph
 
-Upload documents and answer questions using graph relationships, semantic retrieval, evidence-grounded reasoning, and critic review.
+A document-aware chat app with Neo4j graph memory, Chroma retrieval, optional
+web search, critic validation and saved private conversations.
 
-## Overview
+## Current website
 
-The goal is to build a pipeline that ingests documents, extracts structured notes, stores relationships in a graph database, and retrieves evidence through a hybrid graph + vector workflow.
+Sign in with **admin / admin** for the single-account testing phase. The account
+database supports additional users, but public registration is disabled.
 
-## Repository structure
+- **Chat** works without an upload or graph database connection.
+- **Documents** answers using files saved in the selected chat.
+- **Web search** explicitly searches with Tavily and validates cited answers.
+- Upload files and see their tracked size in the left sidebar.
+- Saved chats restore history and memory after signing in again.
+- **Dev** reveals selected parser/agent outputs and an interactive stored graph.
+- **Manage memory** deletes the selected chat's graph, vectors and history.
+- **Benchmark comparison** opens the saved baseline and the exact 199-question,
+  19-passage subset. One primary button starts a fresh run; interrupted runs
+  can resume. Missing optional score measurements are shown as unavailable.
 
-- `src/` — application source code
-- `docs/` — design notes, schema docs, and eval prompts
-- `data/` — raw documents and sample extracted notes
-- `eval/` — evaluation scripts
-- `app/` — UI wrapper
-- `tests/` — starter tests
+Each saved chat has its own graph ID and Chroma collection, checked against its
+owner in SQLite. Files within one chat may share entities; use a separate chat
+for each file when you need disjoint graphs. Demo and real data stay separate.
 
-## Current state
+Document queries retrieve a bounded evidence pool once. The first draft uses a
+small bundle, and critic retries reuse prepared reserves. Python and LangGraph
+share the same agents and validators. `PIPELINE_ENGINE=auto` uses Python in the
+CPU profile and LangGraph in the full profile when installed; Dev offers an
+override. General chat uses Python. Workflow checkpoint/resume is not enabled.
 
-The agents now share ingestion and query pipelines, with a transactional Neo4j adapter, persistent Chroma, a Streamlit upload/chat interface, and a separate offline demo.
+## Local setup
 
-## Run the app
-
-Run from this README's directory (the inner ai-memory-graph-main folder), with Python 3.11+.
+Run these from this directory with Python 3.11+:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m streamlit run app/chatbot_app.py
 ```
 
-The app starts in **Offline demo**. Click **Load sample document** and ask **Who manages Atlas?**
-You can upload TXT, Markdown, PDF, DOCX, CSV, and XLSX. Demo uses scripted extraction,
-keyword search, and quoted passages; its persistent data is isolated in data/demo.
+Preserve an existing `.env` instead of overwriting it. Configure your model
+provider privately there. For document mode, also configure Neo4j/Aura and Chroma.
+The default embedding function downloads its model on first use. For the
+scripted offline document demo, set `APP_DEFAULT_WORKSPACE=demo`; general model
+chat and live web search require real services.
 
-## Full pipeline: local Neo4j or Aura
+To use LangGraph, install `requirements-langgraph.txt`. It is optional; direct
+Python remains available. To enable web search, set `ALLOW_WEB_SEARCH=1`,
+`WEB_SEARCH_PROVIDER=tavily` and `TAVILY_API_KEY`. General chat and document-only
+mode do not perform web searches. File types: TXT, Markdown, PDF, DOCX, CSV, XLSX.
+Scanned PDFs need OCR/Tesseract enabled in parser settings.
 
-Fill in the LLM API key and Neo4j password in .env (a blank copy has been prepared
-locally). On another checkout, copy .env.example to .env first.
-All five model agents use the shared client; each can override its provider/model
-with QUERY_*, EXTRACTION_*, GRAPH_*, REASONING_*, or CRITIC_*.
-
-For **local Neo4j**, use NEO4J_URI=neo4j://localhost:7687. Start a database in
-Neo4j Desktop or, with Docker installed, run:
-
-```powershell
-docker compose up -d
-```
-
-For **Aura**, set NEO4J_URI=neo4j+s://YOUR_INSTANCE.databases.neo4j.io and use
-that database's username and password. Docker is unnecessary.
-See [Neo4j connection documentation](https://neo4j.com/docs/python-manual/current/connect/).
-
-Chroma persists in data/chroma and uses local all-MiniLM-L6-v2 embeddings via
-DefaultEmbeddingFunction. The first ingestion/search downloads the model. This
-v1 choice should be evaluated on your documents. Use a new collection and reingest
-when changing embedding models.
-See [Chroma embedding documentation](https://docs.trychroma.com/guides/embeddings).
-
-Select **Neo4j + Chroma** and click **Connect workspace**. Upload and ingest documents,
-then ask questions. Sources identify the original document, note, section/page when
-supplied by the parser, and citation. Changed files sharing a filename stem require
-**Replace existing document versions**. Failed extraction preserves the previous
-version; replacement commits atomically in the graph. Vector failures remain in
-a persistent outbox; use **Retry pending indexing** to recover.
-
-Scanned PDFs require Tesseract when OCR is enabled in parser configuration.
-Figure descriptions need a vision callback; the standard UI does not provide one.
-
-## Command line and validation
+## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m src.cli --demo ingest data/raw_documents/demo_atlas.txt
-.\.venv\Scripts\python.exe -m src.cli --demo ask "Who manages Atlas?"
-.\.venv\Scripts\python.exe -m src.cli check
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m eval.run_eval --demo
+.\.venv\Scripts\python.exe -m pip install -r requirements-langgraph.txt -r requirements-eval.txt
+.\.venv\Scripts\python.exe -m pytest verification -q --basetemp=.pytest-temp-verification
 ```
 
-Omit --demo to use configured Neo4j, Chroma, and real models. Evaluation executes
-questions and reports responses, insufficiency, and errors. It does not claim
-answer-quality accuracy without annotated expected answers.
-requirements-lock.txt records the exact dependency versions used for validation;
-install it instead of requirements.txt to reproduce that environment.
+The GitHub checkout also retains historical tests under `tests/`. CI runs both
+`tests` and `verification`. Local tests use scripted/mocked external services;
+they do not establish live model quality, AWS latency or production capacity.
 
-Live Neo4j validation creates/removes only its own unique test namespace:
+## Deployment and limits
 
-```powershell
-$env:RUN_NEO4J_TESTS = "1"
-.\.venv\Scripts\python.exe -m pytest tests/test_neo4j_adapter.py -q
-```
+Read [website upgrade notes](docs/WEBSITE_UPGRADE.md) for persistence, deletion,
+legacy-data migration limits, latency tradeoffs and hardware estimates.
+Read [independent deployment](docs/INDEPENDENT_DEPLOYMENT.md) for HTTPS access,
+background operation, restart after reboot and backups. Change the temporary
+password with `python tools/manage_accounts.py password --username admin` before
+opening public access.
 
-## Integration and limits
+Use GitHub as the source of truth and deploy a reviewed commit to AWS. EC2 file
+edits do not automatically update GitHub. Never commit `.env`, uploads, user
+databases or model weights. Keep SQLite, Neo4j and Chroma backups together.
 
-Ingestion: parser → extraction → graph memory evolution → Neo4j + vector outbox.
-Questions: query plan → graph/vector retrieval → reasoning → critic → cited response.
-The critic allows at most two retrieval retries. Drafts failing support checks
-become an insufficient-evidence answer; supported partial answers remain visible.
+This deployment uses one app process and a small corpus; it loads the graph's
+memory state into the process. Horizontal scaling and large-corpus database-side
+retrieval require further work. The new login does not automatically adopt the
+old shared AWS graph. Deployment, DNS/TLS and reboot checks remain pending until
+the updated app is applied and verified on AWS.
 
-Neo4j commits the complete memory state and graph projection in one transaction.
-Browse AMGEntity nodes and AMG_FACT relationships with relation_type, memory_id,
-and status. Records are scoped by NEO4J_GRAPH_ID; revision checks reject stale
-writers. This v1 loads the corpus in memory and updates changed projection records
-on commit while still serializing the complete memory snapshot.
-Use one app process with a small corpus; larger deployments need incremental
-transactions and database-side traversal.
+## Source ZIP and GitHub
 
-See [the integration audit](docs/integration_audit.md) for initial gaps, fixes,
-remaining validation, and team decisions.
-
-## Hardening and deployment
-
-Read [every agent's capabilities and limits](docs/agent_capabilities.md),
-[the measured hardening changes](docs/hardening_report.md), and
-[the team/public deployment checklist](docs/deployment_checklist.md).
-
-Target: private shared team workspace. Set APP_ENV=team, APP_AUTH_REQUIRED=1 and
-APP_ALLOWED_EMAILS; configure OIDC in ignored .streamlit/secrets.toml. Access
-fails closed without a verified allowlisted identity. Local demo uses APP_ENV=local.
-
-Configuration includes LLM_TIMEOUT_SECONDS/LLM_MAX_RETRIES, retrieval top-k/depth/
-score/fact budgets, QUERY_MAX_RETRIES, PARSER_ENABLE_OCR and upload/history limits.
-See .env.example for names and defaults.
-
-Annotated evaluation:
-
-    .\.venv\Scripts\python.exe -m eval.run_eval eval/demo_cases.jsonl --demo
-
-Dockerfile and compose.team.yaml prepare a single-process team app; build and
-service smoke checks are still required on the hosting platform. GitHub Actions
-runs tests/dependency checks after committing/pushing. Public isolation, quotas and
-larger-corpus architecture are release gates described in the checklist.
+The source handoff unzips into `working_project`. It includes the fixed benchmark
+bundle, tests and deployment files; it excludes credentials, user databases,
+uploads, model weights and `.git`. To update your existing GitHub repository,
+copy these files into its local checkout while preserving `.git` and your private
+`.env`, review the changes in GitHub Desktop, commit and push. GitHub access is
+needed only if you ask the assistant to publish the commit or pull request for you.

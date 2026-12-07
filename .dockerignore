@@ -15,3 +15,12 @@ data/demo
 data/uploads
 data/memory_store.json*
 inspect_output.txt
+data/evaluation
+data/benchmark_bundles
+data/presentations
+data/accounts.sqlite3*
+data/workspaces
+data/test-tenant-storage*
+tmp
+tmp_verification*
+verification

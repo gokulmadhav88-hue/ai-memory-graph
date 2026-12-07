@@ -1,0 +1,2 @@
+# Optional orchestration engine. Install after requirements-lock.txt.
+langgraph==1.2.18

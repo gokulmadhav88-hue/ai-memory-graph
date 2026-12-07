@@ -1,0 +1,11 @@
+# Optional lexical scoring image. Build on EC2 after the application image.
+ARG APP_IMAGE=working_project-app
+FROM ${APP_IMAGE}
+USER root
+COPY requirements-eval.txt /app/requirements-eval.txt
+RUN pip install --no-cache-dir -r /app/requirements-eval.txt \
+    && mkdir -p /opt/nltk_data \
+    && python -m nltk.downloader -d /opt/nltk_data punkt punkt_tab \
+    && chmod -R a+rX /opt/nltk_data
+ENV NLTK_DATA=/opt/nltk_data
+USER app

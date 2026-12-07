@@ -27,3 +27,17 @@ data/demo/
 .streamlit/secrets.toml
 .env.*
 !.env.example
+!.env.ollama.example
+# Local verification and generated state
+.verification_deps/
+verification/__pycache__/
+data/accounts.sqlite3*
+data/workspaces/
+data/test-tenant-storage*/
+data/presentations/
+data/evaluation/
+data/benchmark_bundles/
+tmp/
+tmp_verification*/
+!.env.aws.example
+!.env.production.example

@@ -68,7 +68,7 @@ class DemoLLM:
             data = json.loads(prompt.split('\nRepair error:')[0])
             text = data['text']
             entities, relations = {}, []
-            for match in re.finditer(r'([A-Z][\w-]*) is managed by ([A-Z][\w-]*)\.', text):
+            for match in re.finditer(r'([A-Z][\w -]*?) is managed by ([A-Z][\w -]*?)\.', text):
                 subject, obj = match.group(1, 2)
                 entities[subject] = {'name': subject, 'type': 'Product'}
                 entities[obj] = {'name': obj, 'type': 'Person'}
@@ -101,8 +101,17 @@ class DemoLLM:
         eid, text = next((item for item in items if item[0].startswith('E')), items[0])
         text = html.unescape(text).strip()
         question = re.search(r'Question as asked: (.*)', prompt).group(1)
+        identity = re.fullmatch(r'\s*(?:who|what)\s+is\s+(.+?)\s*[?.!]?\s*', question, re.I)
+        if identity:
+            entity = identity.group(1).rstrip('?.!').strip()
+            # Demo stays extractive: choose a source-supported definition rather
+            # than returning the whole chunk or inventing an identity.
+            definitions = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text)
+                           if re.match(re.escape(entity) + r'\s+is\s+(?:a|an|the)\s+', s.strip(), re.I)]
+            if definitions:
+                text = min(definitions, key=len)
         return {'sub_questions': [{'text': question, 'status': 'answered'}], 'triage': [], 'claims': [
                     {'claim_id': 'C1', 'text': text, 'source': 'GRAPH',
                      'kind': 'explicit', 'evidence_ids': [eid]}],
                 'reasoning_steps': [], 'conflicts': [], 'missing_items': [], 'assumptions': [],
-                'verify_topics': [], 'answer_text': f'From the uploaded document: "{text}" [{eid}].'}
+                'verify_topics': [], 'answer_text': f'{text} [{eid}]'}

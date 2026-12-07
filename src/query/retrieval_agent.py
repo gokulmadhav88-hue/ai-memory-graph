@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections import deque
 from typing import Any
 
@@ -96,6 +97,33 @@ def _default_graph_store() -> Any | None:
 
 def _fold(s: str) -> str:
     return "".join(ch for ch in s.casefold() if ch.isalnum())
+
+
+def _canonical_targets(targets, query, store):
+    """Resolve an unambiguous shortened name without matching inside words."""
+    nodes = getattr(store, 'nodes', None)
+    if not isinstance(nodes, dict):
+        return targets
+    values = list(nodes.values())
+    resolved = []
+    generic = {'project', 'company', 'organization', 'person', 'team', 'city', 'the', 'a', 'an'}
+    for target in targets:
+        exact = [n for n in values if _fold(target) in {
+            _fold(n['name']), *(_fold(a) for a in n.get('aliases', []) if isinstance(a, str))}]
+        candidates = exact
+        if not candidates and target.casefold() not in generic:
+            pattern = re.compile(r'(?<!\w)' + re.escape(target) + r'(?!\w)', re.I)
+            candidates = [n for n in values if pattern.search(n['name']) or any(
+                pattern.search(a) for a in n.get('aliases', []) if isinstance(a, str))]
+            if len(candidates) > 1:
+                mentioned = [n for n in candidates if re.search(
+                    r'(?<!\w)' + re.escape(n['name']) + r'(?!\w)', query, re.I)]
+                candidates = mentioned if len(mentioned) == 1 else []
+        names = [n['name'] for n in candidates] if candidates else [target]
+        for name in names:
+            if name not in resolved:
+                resolved.append(name)
+    return resolved
 
 
 def _subgraph_to_facts(subgraph: Any, targets: list[str], *, graph_depth: int = GRAPH_DEPTH,
@@ -260,6 +288,7 @@ def retrieve(plan: dict, top_k: int = DEFAULT_TOP_K, *, vector_store: Any = None
 def _retrieve(clean, notes, top_k, *, graph_store, vector_store, min_score,
               graph_depth, max_graph_facts):
     route, query_text, targets = clean["route"], clean["query"], clean["entities"]
+    targets = _canonical_targets(targets, query_text, graph_store)
 
     if not query_text:
         return {"chunks": [], "graph_facts": [], "was_filtered": False, "route_used": route,

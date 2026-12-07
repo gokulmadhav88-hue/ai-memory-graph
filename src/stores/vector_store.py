@@ -188,6 +188,23 @@ class VectorStore:
             raise StoreError(f"vector delete failed for doc '{doc_id}': {e}") from e
         return len(ids)
 
+    def delete_all(self):
+        """Delete the named collection only. Safe to retry after partial cleanup."""
+        try:
+            if self._client is None:
+                import chromadb
+                self._client = chromadb.PersistentClient(path=self._persist_path)
+            try:
+                self._client.delete_collection(name=self.collection_name)
+            except Exception as exc:
+                # Chroma 1.x reports a missing collection with NotFoundError.
+                from chromadb.errors import NotFoundError
+                if not isinstance(exc, NotFoundError):
+                    raise
+            self._collection = None
+        except Exception as exc:
+            raise StoreError(f'vector collection deletion failed ({type(exc).__name__})') from exc
+
 
 # ---------------------------------------------------------------------------
 # Module-level API (matches the contract: vector_store.add / query / delete_document)

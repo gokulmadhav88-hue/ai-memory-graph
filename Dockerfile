@@ -4,6 +4,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr l
     && rm -rf /var/lib/apt/lists/*
 COPY requirements-lock.txt .
 RUN pip install --no-cache-dir -r requirements-lock.txt
+COPY requirements-eval.txt .
+ARG INSTALL_BENCHMARK=true
+RUN if [ "$INSTALL_BENCHMARK" = "true" ]; then \
+    pip install --no-cache-dir -r requirements-eval.txt \
+    && mkdir -p /opt/nltk_data \
+    && python -m nltk.downloader -d /opt/nltk_data punkt punkt_tab \
+    && chmod -R a+rX /opt/nltk_data; fi
+ENV NLTK_DATA=/opt/nltk_data
+ARG INSTALL_LANGGRAPH=false
+COPY requirements-langgraph.txt .
+RUN if [ "$INSTALL_LANGGRAPH" = "true" ]; then pip install --no-cache-dir -r requirements-langgraph.txt; fi
 COPY . .
 RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --create-home app \
     && mkdir -p /app/data/chroma /app/data/demo /home/app/.cache/chroma \

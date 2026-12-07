@@ -42,12 +42,13 @@ class Settings:
     max_upload_files: int = 10
     max_history_turns: int = 20
     enable_ocr: bool = False
+    enable_web_search: bool = False
 
     @classmethod
     def from_env(cls):
         app_env = os.getenv('APP_ENV', 'local').strip().lower()
         if app_env not in ('local', 'team'):
-            raise ConfigurationError('APP_ENV must be local or team; public user isolation is not implemented')
+            raise ConfigurationError('APP_ENV must be local or team')
         auth = boolean('APP_AUTH_REQUIRED', app_env == 'team')
         emails = tuple(dict.fromkeys(x.strip().casefold() for x in
                                     os.getenv('APP_ALLOWED_EMAILS', '').split(',') if x.strip()))
@@ -63,4 +64,5 @@ class Settings:
                    number('QUERY_MAX_RETRIES', 2, 0, 2),
                    number('APP_MAX_UPLOAD_FILES', 10, 1, 50),
                    number('APP_MAX_HISTORY_TURNS', 20, 2, 100),
-                   boolean('PARSER_ENABLE_OCR'))
+                   boolean('PARSER_ENABLE_OCR'),
+                   boolean('ALLOW_WEB_SEARCH'))

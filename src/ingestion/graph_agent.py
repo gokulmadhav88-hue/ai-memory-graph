@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import re
+from difflib import SequenceMatcher
+from src.performance import cpu_query_mode
 from .extraction_agent import ExtractionAgent, timestamp, utc_now
 
 class MemoryIntegrationError(ValueError):
@@ -167,10 +169,31 @@ class GraphAgent:
                 raise MemoryIntegrationError('Store lacks memory adapter capability: ' + name)
 
     def _resolve(self, entity, note_id):
+        from .control import checkpoint
+        checkpoint()
         store = self.graph_store
         options = [n for n in store.nodes.values() if n['entity_type'] == entity['type']]
         matches = [n for n in options if normalized(entity['name']) in {normalized(n['name']), *(normalized(a) for a in n['aliases'])}]
         node = matches[0] if matches else None
+        if node is None and cpu_query_mode():
+            # Distinct names are kept distinct. A model is useful only when an
+            # existing name/alias is a plausible spelling or abbreviation match.
+            key = normalized(entity['name'])
+            tokens = set(key.split())
+            generic = {'lab', 'laboratory', 'report', 'dataset', 'project', 'team', 'group', 'research'}
+            def plausible(candidate):
+                for name in [candidate['name'], *candidate['aliases']]:
+                    other = normalized(name)
+                    acronym = ''.join(w[0] for w in other.split() if w)
+                    meaningful = tokens - generic
+                    other_meaningful = set(other.split()) - generic
+                    if (meaningful & other_meaningful or key.replace(' ', '') == other.replace(' ', '') or
+                            (meaningful and other_meaningful and SequenceMatcher(None,
+                                ' '.join(sorted(meaningful)), ' '.join(sorted(other_meaningful))).ratio() >= .65) or
+                            (len(acronym) >= 2 and key.replace(' ', '') == acronym)):
+                        return True
+                return False
+            options = [n for n in options if plausible(n)]
         if node is None and self.llm and options:
             # Token overlap prioritizes candidates; similarity itself never authorizes merging.
             tokens = set(normalized(entity['name']).split())
@@ -245,7 +268,7 @@ class GraphAgent:
                 # Persist before indexing. A failed index write stays in an outbox for retry.
                 if not defer_commit:
                     store.commit()
-            except Exception:
+            except BaseException:
                 store.restore(snapshot)
                 raise
             if not defer_commit:
@@ -265,6 +288,13 @@ class GraphAgent:
         candidates = [m for m in store.memories.values() if m['status'] == 'active' and
             (set(mapping.values()) & set(m['entity_ids']) or m['content'] == note['content'])]
         candidates.sort(key=lambda m: len(set(mapping.values()) & set(m['entity_ids'])), reverse=True)
+        if cpu_query_mode() and note['relations']:
+            # A proposal cannot legally consolidate different facts; updates also
+            # require the same subject/predicate set. Skip provably irrelevant
+            # candidates before prompting, retaining each distinct source.
+            keys = {(mapping[r['subject']], r['relation']) for r in note['relations']}
+            candidates = [m for m in candidates if
+                          {(r[0], r[1]) for r in m['relations']} == keys]
         decision = self._propose(note, deepcopy(candidates[:self.max_candidates]))
         action = decision['action']
         targets = [store.memories[i] for i in decision['target_ids']]

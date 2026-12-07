@@ -21,8 +21,11 @@ It never decides retries (Critic) and never touches any store (rules 42-43).
 import importlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
+from src.performance import cpu_query_mode
+from src.tracing import emit
 
 from . import external_search as ext
 from . import prompts
@@ -53,6 +56,15 @@ class ReasoningConfig:
     max_evidence_items: int = 30     # size budget for internal evidence shown to the model
     max_evidence_chars: int = 24000  # roughly 6k tokens; lower-ranked items are dropped
     strict_grounding: bool = False   # True: a date/number missing from the cited evidence forces a repair
+    analyze_question: bool = True
+    compact_output: bool = False
+
+    @classmethod
+    def from_environment(cls):
+        if cpu_query_mode():
+            return cls(analysis_max_tokens=256, answer_max_tokens=1000,
+                       analyze_question=False, compact_output=True)
+        return cls()
 
 
 class _StepFailed(Exception):
@@ -208,6 +220,43 @@ def _assemble(profile: QuestionProfile, parsed: dict, ev_full: NormalizedEvidenc
     return draft, issues
 
 
+def _expand_cpu_answer(raw, profile, evidence):
+    """Expand the small model's answer into the unchanged public claim contract."""
+    if not isinstance(raw, dict) or 'answerable' not in raw or 'claims' in raw:
+        return raw
+    if type(raw.get('answerable')) is not bool or not isinstance(raw.get('evidence_ids'), list) or not all(
+            isinstance(i, str) and i for i in raw['evidence_ids']):
+        raise SchemaError('Compact answer requires answerable boolean and evidence_ids list')
+    text = raw.get('answer_text')
+    if not isinstance(text, str) or not text.strip():
+        raise SchemaError('Compact answer_text is empty')
+    ids = list(dict.fromkeys(raw['evidence_ids']))
+    if raw['answerable'] and not ids:
+        raise SchemaError('A supported answer must identify its evidence')
+    if ids and not re.search(r'\[[A-Za-z]\d+\]', text):
+        text = text.rstrip() + ' ' + ' '.join('[' + i + ']' for i in ids)
+    inference = _list(raw, 'inference_steps')
+    conflicts = _list(raw, 'conflicts')
+    if not all(isinstance(item, dict) for item in inference + conflicts):
+        raise SchemaError('Inference steps and conflicts must contain objects')
+    missing_information = raw.get('missing_information')
+    if missing_information is not None and not isinstance(missing_information, str):
+        raise SchemaError('missing_information must be text or null')
+    steps = [dict(item, step=index + 1) for index, item in enumerate(inference)]
+    if len(ids) > 1 and not steps:
+        steps = [{'step': index + 1, 'description': evidence.get(eid).text,
+                  'evidence_ids': [eid]} for index, eid in enumerate(ids) if evidence.get(eid)]
+    claims = [{'claim_id': 'C1', 'text': re.sub(r'\[[A-Za-z]\d+\]', '', text).strip(),
+               'source': 'GRAPH', 'kind': 'derived' if steps else 'explicit', 'evidence_ids': ids}] if ids else []
+    missing = [] if raw['answerable'] else [{'sub_question': profile.original_question,
+        'description': missing_information or 'The requested information is missing from the supplied evidence.'}]
+    return {'answer_text': text, 'claims': claims, 'missing_items': missing,
+            'sub_questions': [{'text': profile.original_question,
+                               'status': 'answered' if raw['answerable'] else 'missing'}],
+            'reasoning_steps': steps, 'conflicts': [dict(c, kind='internal') for c in conflicts],
+            'temporal_checks': raw.get('temporal_checks', [])}
+
+
 def _generate(llm, prompt_pair, profile, ev_full, web_items, allow_external,
               base_warnings, cfg) -> tuple[AnswerDraft, dict]:
     """call -> parse -> assemble -> validate; on failure, ask the model to repair
@@ -215,6 +264,8 @@ def _generate(llm, prompt_pair, profile, ev_full, web_items, allow_external,
     raw = _call(llm, prompt_pair, cfg.answer_max_tokens)
     for attempt in range(cfg.repair_attempts + 1):
         try:
+            if cfg.compact_output and not web_items:
+                raw = _expand_cpu_answer(raw, profile, ev_full)
             parsed = _parse_output(raw)
             draft, issues = _assemble(profile, parsed, ev_full, web_items, allow_external, base_warnings,
                                       cfg.strict_grounding)
@@ -236,6 +287,10 @@ def _generate(llm, prompt_pair, profile, ev_full, web_items, allow_external,
 # ---------------------------------------------------------------------------
 
 def _analyze(question, normalized_question, llm, cfg, warnings) -> QuestionProfile:
+    if not cfg.analyze_question:
+        warnings.append('CPU query profile: separate model question analysis skipped; '
+                        'using the original question and planner rewrite.')
+        return QuestionProfile.basic(question, normalized_question)
     try:
         raw = _call(llm, prompts.analysis_prompt(question, normalized_question), cfg.analysis_max_tokens)
         raw["original_question"] = question                       # rule 1: never lose the original
@@ -280,10 +335,14 @@ def _external_stage(llm, search, profile, ev, internal: AnswerDraft, internal_pa
     do_search = search or (lambda q: ext.search(q, cfg.results_per_query))
     results: list[dict] = []
     for q in gate.queries:
+        emit('web_search', 'started', {'query': q, 'route': gate.mode})
         try:
-            results.extend(do_search(q)[: cfg.results_per_query])
+            found = do_search(q)[: cfg.results_per_query]
+            results.extend(found)
+            emit('web_search', 'completed', {'query': q, 'results': found})
         except Exception as e:  # network error, not configured, backend bug (rule 35)
-            internal.warnings.append(f"external search failed for one query: {type(e).__name__}: {e}")
+            internal.warnings.append(f"external search failed for one query ({type(e).__name__})")
+            emit('web_search', 'failed', {'error_type': type(e).__name__})
     web_items = ext.results_to_evidence(results)
     if not web_items:
         internal.warnings.append("external search returned nothing usable; answer uses uploaded documents only")
@@ -322,7 +381,7 @@ def write_answer(question: str, evidence, *, llm=None, search: Callable[[str], l
     normalized_question  optional typo-fixed question from the Query Agent
     critic_feedback   why the previous attempt was rejected (used on retries, rule 41)
     """
-    cfg = config or ReasoningConfig()
+    cfg = config or ReasoningConfig.from_environment()
     ev = evidence if isinstance(evidence, NormalizedEvidence) else NormalizedEvidence.from_bundle(evidence)
     ev = V.trim_evidence(ev, cfg.max_evidence_items, cfg.max_evidence_chars, cfg.max_item_chars)
     warnings: list[str] = list(ev.warnings)
@@ -343,6 +402,17 @@ def write_answer(question: str, evidence, *, llm=None, search: Callable[[str], l
     if ev.is_empty and not allow_external:                       # nothing to reason over, no LLM needed
         return _no_internal(QuestionProfile.basic(question, normalized_question), ev, warnings)
 
+    if cfg.compact_output and not cfg.verify_claims:
+        from .graph_proof import graph_proof
+        proof = graph_proof(question, ev)
+        if proof:
+            profile = QuestionProfile.basic(question)
+            parsed = _parse_output(_expand_cpu_answer(proof.compact_answer(), profile, ev))
+            direct, issues = _assemble(profile, parsed, ev, [], allow_external,
+                warnings + ['Answer read from a source-checked graph path; no generative answer call.'], True)
+            if not V.has_errors(issues):
+                return direct
+
     llm = llm or _default_llm()
     profile = _analyze(question, normalized_question, llm, cfg, warnings)
 
@@ -351,7 +421,8 @@ def write_answer(question: str, evidence, *, llm=None, search: Callable[[str], l
         internal = _no_internal(profile, ev, warnings)
     else:
         try:
-            pair = prompts.answer_prompt(profile, ev.items, critic_feedback, cfg.max_item_chars,
+            builder = prompts.compact_answer_prompt if cfg.compact_output else prompts.answer_prompt
+            pair = builder(profile, ev.items, critic_feedback, cfg.max_item_chars,
                                          ev.was_filtered, ev.notes, len(ev.omitted_ids))
             internal, internal_parsed = _generate(llm, pair, profile, ev, [], False, warnings, cfg)
         except _StepFailed as e:

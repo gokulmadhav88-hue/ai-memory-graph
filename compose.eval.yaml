@@ -1,0 +1,9 @@
+# Overlay on compose.aws.free.yaml only during headless evaluation.
+services:
+  app:
+    image: working_project-eval
+    build:
+      context: .
+      dockerfile: Dockerfile.eval
+    volumes:
+      - ./benchmark:/app/benchmark:ro

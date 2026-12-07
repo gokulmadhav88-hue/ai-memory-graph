@@ -1,0 +1,38 @@
+# Standalone private cloud VM stack: hosted Aura graph + Ollama/Chroma on the VM.
+# Run builds, downloads and inference on the VM; laptop uses SSH/SCP/browser only.
+# Use this file by itself; it has no local Neo4j service and needs Aura credentials.
+services:
+  ollama:
+    image: ollama/ollama:0.24.0
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    restart: unless-stopped
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_LANGGRAPH: "${INSTALL_LANGGRAPH:-false}"
+    env_file: .env
+    environment:
+      APP_ENV: local
+      APP_AUTH_REQUIRED: "0"
+      NEO4J_URI: "${NEO4J_URI:?Set the Aura neo4j+s URI in .env}"
+      NEO4J_USERNAME: "${NEO4J_USERNAME:-neo4j}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:?Set the Aura password in .env}"
+      OLLAMA_BASE_URL: http://ollama:11434
+      CHROMA_PATH: /app/data/chroma
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - app_data:/app/data
+      - embedding_cache:/home/app/.cache/chroma
+    depends_on:
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+volumes:
+  ollama_models:
+  app_data:
+  embedding_cache:

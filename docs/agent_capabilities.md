@@ -1,5 +1,11 @@
 # Agent capabilities and remaining limits
 
+> Historical module audit from the original project. This handoff additionally
+> implements native Ollama and optional LangGraph orchestration. Read
+> `ARCHITECTURE_HANDOFF.md`, `HANDOFF_VALIDATION.md`, and `CLOUD_DEPLOYMENT.md`
+> for current integration and cloud setup; historical test claims below are
+> independently rerun in the accompanying progress evidence.
+
 Audited against the local implementation on 14 October 2026, including the integration hardening changes. These describe code capabilities, not a claim that real models or hosted services have passed acceptance testing.
 
 ## What runs now

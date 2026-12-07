@@ -15,7 +15,7 @@ def main():
     ask = sub.add_parser('ask')
     ask.add_argument('question')
     check = sub.add_parser('check')
-    check.add_argument('--probe-model', action='store_true', help='Makes a small paid request to each distinct model')
+    check.add_argument('--probe-model', action='store_true', help='Makes a small real request to each distinct model (API providers may charge)')
     sub.add_parser('warmup')
     args = parser.parse_args()
     if args.command == 'check' and args.demo and args.probe_model:

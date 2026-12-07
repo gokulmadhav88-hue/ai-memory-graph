@@ -1,0 +1,58 @@
+# Cloud VM over SSH only; laptop uses SSH/SCP/browser. For team OIDC see docs/deployment_checklist.md.
+# APP_ENV=local is private authentication mode; models, embeddings and storage run on the VM.
+# No public service ports; persistent Chroma runs embedded in the one app process.
+services:
+  neo4j:
+    image: neo4j:5.26-community
+    environment:
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}"
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1G
+      NEO4J_server_memory_pagecache_size: 512m
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:7474/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 18
+    restart: unless-stopped
+  ollama:
+    image: ollama/ollama:0.24.0
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    restart: unless-stopped
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_LANGGRAPH: "${INSTALL_LANGGRAPH:-false}"
+    env_file: .env
+    environment:
+      APP_ENV: local
+      APP_AUTH_REQUIRED: "0"
+      NEO4J_URI: neo4j://neo4j:7687
+      OLLAMA_BASE_URL: http://ollama:11434
+      CHROMA_PATH: /app/data/chroma
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - app_data:/app/data
+      - embedding_cache:/home/app/.cache/chroma
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+volumes:
+  neo4j_data:
+  ollama_models:
+  app_data:
+  embedding_cache:

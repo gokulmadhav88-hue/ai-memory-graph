@@ -171,6 +171,19 @@ class Neo4jStore(MemoryStore):
         except Exception as exc:
             raise StoreError(f'Neo4j query failed ({type(exc).__name__})') from exc
 
+    def delete_all(self):
+        """Delete only this graph partition, including its internal projection."""
+        self.connect()
+        try:
+            with self.lock, self._driver.session(database=self.database) as session:
+                session.execute_write(lambda tx: tx.run(
+                    'MATCH (n {graph_id:$graph_id}) DETACH DELETE n', graph_id=self.graph_id).consume())
+                self.restore(MemoryStore().snapshot())
+                self._committed_state = self.snapshot()
+                self._revision = 0
+        except Exception as exc:
+            raise StoreError(f'Neo4j scoped deletion failed ({type(exc).__name__})') from exc
+
     def close(self):
         if self._driver is not None:
             self._driver.close()

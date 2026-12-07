@@ -5,6 +5,9 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+from src.performance import cpu_query_mode
+from src.tracing import emit
+from copy import deepcopy
 
 ENTITY_TYPES = {'Person', 'Organization', 'Product', 'Location', 'Event', 'Concept', 'Date', 'Other'}
 
@@ -62,6 +65,94 @@ class ExtractionAgent:
         self.llm = llm
 
     @staticmethod
+    def normalize(raw):
+        """Repair spelling-form mismatches without inventing entities or facts."""
+        if not isinstance(raw, dict):
+            return raw
+        raw = deepcopy(raw)
+        entities = raw.get('entities')
+        if not isinstance(entities, list):
+            return raw
+        names = {}
+        for entity in entities:
+            if not isinstance(entity, dict) or not isinstance(entity.get('name'), str):
+                continue
+            entity['name'] = entity['name'].strip()
+            key = entity['name'].casefold()
+            names[key] = entity['name'] if key not in names else None
+        if isinstance(raw.get('relations'), list):
+            for relation in raw['relations']:
+                if not isinstance(relation, dict):
+                    continue
+                for key in ('subject', 'object'):
+                    value = relation.get(key)
+                    if isinstance(value, str) and names.get(value.strip().casefold()):
+                        relation[key] = names[value.strip().casefold()]
+                value = relation.get('relation')
+                if isinstance(value, str):
+                    value = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', value.strip())
+                    relation['relation'] = re.sub(r'[^a-z0-9]+', '_', value.lower()).strip('_')
+        return raw
+
+    @staticmethod
+    def grounded_facts(raw, text):
+        """Keep directly stated links that a small model may omit from its summary.
+
+        These rules only match complete positive sentences between declared entity
+        names. They do not infer relationships, resolve pronouns, or use world knowledge.
+        """
+        if not isinstance(raw, dict) or not raw.get('is_informative') or not isinstance(raw.get('entities'), list) or not isinstance(raw.get('relations'), list):
+            return raw
+        raw = deepcopy(raw)
+        names = {e['name'].casefold(): e['name'] for e in raw['entities']
+                 if isinstance(e, dict) and isinstance(e.get('name'), str)}
+        # A relation endpoint explicitly present in its exact source quote is a
+        # declared source entity even when the model forgot its separate entity row.
+        for relation in raw['relations']:
+            if not isinstance(relation, dict):
+                continue
+            quote = relation.get('evidence_quote')
+            if not isinstance(quote, str) or quote not in text:
+                continue
+            for key in ('subject', 'object'):
+                name = relation.get(key)
+                if (isinstance(name, str) and name.strip() and name.casefold() not in names and
+                        re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', quote, re.I)):
+                    raw['entities'].append({'name': name, 'type': 'Other'})
+                    names[name.casefold()] = name
+        if not names:
+            return raw
+        names_pattern = '|'.join(re.escape(name) for name in sorted(names.values(), key=len, reverse=True))
+        predicates = {'is managed by': 'managed_by', 'was managed by': 'managed_by',
+            'works for': 'works_for', 'works at': 'works_at', 'is employed by': 'employed_by',
+            'is based in': 'based_in', 'is located in': 'located_in', 'lives in': 'lives_in',
+            'is owned by': 'owned_by', 'belongs to': 'belongs_to', 'was founded by': 'founded_by'}
+        verbs = '|'.join(re.escape(p) for p in predicates)
+        pattern = re.compile(r'^\s*(?P<subject>' + names_pattern + r')\s+(?P<verb>' + verbs +
+                             r')\s+(?P<object>' + names_pattern + r')[.!]?\s*$', re.I)
+        present = {(r.get('subject', '').casefold(), r.get('relation'), r.get('object', '').casefold())
+                   for r in raw['relations'] if isinstance(r, dict) and isinstance(r.get('subject'), str) and isinstance(r.get('object'), str)}
+        added = []
+        for sentence in re.split(r'(?<=[.!?])\s+|[\r\n]+', text):
+            match = pattern.fullmatch(sentence)
+            if not match:
+                continue
+            subject, obj = names[match['subject'].casefold()], names[match['object'].casefold()]
+            predicate = predicates[match['verb'].lower()]
+            key = (subject.casefold(), predicate, obj.casefold())
+            if key in present:
+                continue
+            fact = {'subject': subject, 'relation': predicate, 'object': obj,
+                    'evidence_quote': sentence.strip(), 'event_time': None,
+                    'extraction_method': 'explicit_statement_rule'}
+            raw['relations'].append(fact)
+            present.add(key)
+            added.append(fact)
+        if added:
+            emit('extraction_coverage', 'completed', {'source_checked_additions': added})
+        return raw
+
+    @staticmethod
     def validate(raw, text):
         if not isinstance(raw, dict) or type(raw.get('is_informative')) is not bool:
             raise ExtractionError('is_informative must be boolean')
@@ -82,7 +173,7 @@ class ExtractionAgent:
             names.add(e['name'])
         for r in raw['relations']:
             if not isinstance(r, dict) or not isinstance(r.get('subject'), str) or not isinstance(r.get('object'), str) or r.get('subject') not in names or r.get('object') not in names or not re.fullmatch(r'[a-z][a-z0-9_]*', str(r.get('relation', ''))):
-                raise ExtractionError('Invalid relation')
+                raise ExtractionError('Invalid relation: subject/object must match declared entity names and relation must be lowercase snake_case')
             q = r.get('evidence_quote')
             if not isinstance(q, str) or not q.strip() or q not in text:
                 raise ExtractionError('Relation requires an exact source quote')
@@ -122,11 +213,23 @@ class ExtractionAgent:
             'only when explicitly supported, otherwise null. Upload time is not event time. Conversation claims '
             'are speaker assertions, not verified truth. Do not extract passwords, tokens or other secrets. '
             'For boilerplate/noise set is_informative=false, lists empty and context empty.')
+        system += (' Preserve entity spelling and capitalization from the text. '
+                   'Represent each explicit subject-predicate-object fact as a separate relation; '
+                   'do not replace a direct relationship with a broad summary. '
+                   'A passive sentence "Project Z is managed by Person P" means '
+                   'subject Project Z, relation managed_by, object Person P. '
+                   'Only add a relation if its exact quote supports that subject and object. '
+                   'Do not infer an unrelated object from surrounding topic alone. '
+                   'Include explicit locations, dates, ownership and membership facts when present.')
+        if cpu_query_mode():
+            system += (' Keep context to one concise sentence, keywords to the most useful eight, '
+                       'and title short. Context and title must be strings. Copy evidence_quote '
+                       'verbatim from input; never paraphrase a quote. Preserve supported facts.')
         prompt = json.dumps({'text': text, 'section': note.section, 'source_type': source_type, 'source_time': source_time})
         error = ''
         for attempt in range(2):
             try:
-                raw = complete_json(prompt + ('\nRepair error: ' + error if attempt else ''), system=system, max_tokens=2000)
+                raw = self.grounded_facts(self.normalize(complete_json(prompt + ('\nRepair error: ' + error if attempt else ''), system=system, max_tokens=2000)), text)
                 if not isinstance(raw, dict):
                     raise ExtractionError('LLM output must be a JSON object')
                 self.validate(raw, text)
@@ -139,7 +242,14 @@ class ExtractionAgent:
                 note.title = raw.get('title', '')
                 return note
             except Exception as exc:
+                from src.llm_client import LLMError, StructuredOutputError
+                if isinstance(exc, LLMError) and not isinstance(exc, StructuredOutputError):
+                    # Transport retries belong to the shared client. Repeating a
+                    # ten-minute failed call cannot repair source/schema validation.
+                    raise
                 error = str(exc)
+                emit('extraction_validation', 'failed', {'error': error,
+                    'candidate': raw if 'raw' in locals() else None}, attempt=attempt)
         raise ExtractionError('Failed after one repair: ' + error)
 
     def extract(self, text, source_document_id):

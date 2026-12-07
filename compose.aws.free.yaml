@@ -1,0 +1,50 @@
+# AWS Free-plan CPU trial, eu-north-1. Run on EC2 only; laptop uses SSH/SCP/browser.
+# Use this file alone. Neo4j lives in Aura Free to conserve the EC2 VM's RAM.
+services:
+  ollama:
+    image: ollama/ollama:0.24.0
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_LANGGRAPH: "${INSTALL_LANGGRAPH:-false}"
+    env_file: .env
+    environment:
+      APP_ENV: local
+      APP_AUTH_REQUIRED: "0"
+      NEO4J_URI: "${NEO4J_URI:?Set your Aura neo4j+s URI in .env}"
+      NEO4J_USERNAME: "${NEO4J_USERNAME:-neo4j}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:?Set your private Aura password in .env}"
+      OLLAMA_BASE_URL: http://ollama:11434
+      CHROMA_PATH: /app/data/chroma
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - app_data:/app/data
+      - embedding_cache:/home/app/.cache/chroma
+    depends_on:
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  ollama_models:
+  app_data:
+  embedding_cache:
